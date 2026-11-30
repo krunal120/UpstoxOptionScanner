@@ -190,6 +190,17 @@ public class AutonomousTradingService : BackgroundService, IAutonomousTradingSer
             return;
         }
 
+        // Index Direction Cooldown: Enforce 5-minute lockout on same index direction (e.g. NIFTY_CE) to prevent strike-hopping
+        var indexDirKey = $"{signal.UnderlyingKey}_{signal.SelectedOptionType}";
+        if (_reEntryCooldowns.TryGetValue(indexDirKey, out var indexCooldownExpiry) &&
+            DateTime.UtcNow < indexCooldownExpiry)
+        {
+            var remaining = (indexCooldownExpiry - DateTime.UtcNow).TotalMinutes;
+            _logger.LogWarning("[AUTO-TRADER RE-ENTRY COOLDOWN VETO] Rejected {Direction} for {Underlying}: 5-minute post-exit cooling period active for another {Mins:F1} minutes to prevent strike-hopping.",
+                signal.Direction, signal.UnderlyingKey, remaining);
+            return;
+        }
+
         var activeExpStr = _subscriptionManager.GetCurrentExpiry(signal.UnderlyingKey);
         if (!string.IsNullOrWhiteSpace(activeExpStr) &&
             DateTime.TryParse(activeExpStr, out var activeExp) &&
@@ -574,6 +585,12 @@ public class AutonomousTradingService : BackgroundService, IAutonomousTradingSer
         }
         var dirStrikeKey = $"{trade.OptionType}_{trade.StrikePrice:F0}";
         _reEntryCooldowns[dirStrikeKey] = cooldownUntil;
+
+        // Enforce 5-minute directional cooldown across the ENTIRE underlying index (e.g. NIFTY_CE)
+        // Prevents "strike-hopping" (exiting 25900 CE on a pullback and immediately buying 25950 CE during the same pullback)
+        var profile = IndexRegistry.GetProfile(trade.TradingSymbol ?? trade.InstrumentKey);
+        var indexDirKey = $"{profile.UnderlyingKey}_{trade.OptionType}";
+        _reEntryCooldowns[indexDirKey] = DateTime.UtcNow.AddMinutes(5);
 
         _logger.LogInformation("[AUTO-TRADER COOLDOWN ENFORCED] 15-minute re-entry lockout applied for {Symbol} ({Direction} Strike {Strike:F0}) until {Time:HH:mm:ss} UTC.",
             trade.TradingSymbol, trade.OptionType, trade.StrikePrice, cooldownUntil);
