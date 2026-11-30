@@ -173,7 +173,8 @@ public class StrategyEngine : IStrategyEngine
         decimal t2Premium = 0m;
         decimal rRatio = 0m;
         decimal riskAmount = 0m;
-        int lotSize = 65; // NIFTY lot size
+        var profile = IndexRegistry.GetProfile(context.UnderlyingKey);
+        int lotSize = profile.LotSize;
 
         if (selectedContract != null && entryPremium > 0m)
         {
