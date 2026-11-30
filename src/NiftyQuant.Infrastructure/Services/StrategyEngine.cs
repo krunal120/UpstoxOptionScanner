@@ -50,7 +50,9 @@ public class StrategyEngine : IStrategyEngine
 
         // Evaluate all strategy families
         StrategyEvaluationResult? bestEvaluation = null;
+        StrategyEvaluationResult? highestScoringEvaluation = null;
         decimal highestScore = -1m;
+        decimal highestScoringAny = -1m;
 
         foreach (var evaluator in _evaluators)
         {
@@ -58,6 +60,12 @@ public class StrategyEngine : IStrategyEngine
             {
                 var eval = evaluator.Evaluate(context, regime);
                 decimal score = Math.Max(eval.BullishScore, eval.BearishScore);
+                if (score > highestScoringAny)
+                {
+                    highestScoringAny = score;
+                    highestScoringEvaluation = eval;
+                }
+
                 if (eval.HasSignal && score > highestScore)
                 {
                     highestScore = score;
@@ -70,11 +78,14 @@ public class StrategyEngine : IStrategyEngine
             }
         }
 
+        // Active evaluation: use signal evaluation if triggered, otherwise display highest scoring evaluation for live UI transparency
+        var displayEval = bestEvaluation ?? highestScoringEvaluation;
+
         // Composite scoring
-        decimal compositeBullScore = bestEvaluation?.BullishScore ?? 0m;
-        decimal compositeBearScore = bestEvaluation?.BearishScore ?? 0m;
+        decimal compositeBullScore = displayEval?.BullishScore ?? 0m;
+        decimal compositeBearScore = displayEval?.BearishScore ?? 0m;
         SignalDirection direction = bestEvaluation?.Direction ?? SignalDirection.Wait;
-        StrategyFamily family = bestEvaluation?.StrategyFamily ?? StrategyFamily.None;
+        StrategyFamily family = displayEval?.StrategyFamily ?? StrategyFamily.None;
 
         // Apply Time-of-Day Veto (IST market session: 09:30 to 15:10, waits for opening 15m candle to close)
         var istNow = TimeZoneInfo.ConvertTimeFromUtc(DateTime.SpecifyKind(context.EvaluationTimeUtc, DateTimeKind.Utc), IstZone);
@@ -82,14 +93,24 @@ public class StrategyEngine : IStrategyEngine
         var sessionEndTrading = new TimeSpan(15, 10, 0);   // No new trades in final 20 minutes
 
         var reasons = new List<SignalReason>();
-        if (bestEvaluation?.Reasons != null)
+        if (displayEval?.Reasons != null)
         {
-            reasons.AddRange(bestEvaluation.Reasons.Select(r => new SignalReason
+            reasons.AddRange(displayEval.Reasons.Select(r => new SignalReason
             {
                 Category = r.Category,
                 ScoreContribution = r.ScoreContribution,
                 Description = r.Description
             }));
+        }
+
+        if (bestEvaluation == null && (compositeBullScore > 0m || compositeBearScore > 0m))
+        {
+            reasons.Add(new SignalReason
+            {
+                Category = "Status",
+                ScoreContribution = 0m,
+                Description = $"Setup forming: Current score ({Math.Max(compositeBullScore, compositeBearScore):F0}%) is below 65% execution threshold. Standing by for confirmation."
+            });
         }
 
         var technicalDirection = direction;
