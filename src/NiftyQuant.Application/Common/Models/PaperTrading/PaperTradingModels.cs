@@ -91,6 +91,8 @@ public class AutonomousTradingStatusDto
     public int TotalOrdersExitedToday { get; set; }
     public int ActivePositionsCount { get; set; }
     public string StatusMessage { get; set; } = "Autonomous Trader Running";
+    public string? LastSkipOrVetoReason { get; set; }
+    public DateTime? LastSkipOrVetoTimeUtc { get; set; }
 }
 
 public class ToggleAutoTradingRequest

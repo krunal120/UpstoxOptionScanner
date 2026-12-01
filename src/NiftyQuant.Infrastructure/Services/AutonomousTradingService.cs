@@ -37,6 +37,8 @@ public class AutonomousTradingService : BackgroundService, IAutonomousTradingSer
     private DateTime? _lastExecutionTime;
     private int _totalOrdersPunchedToday = 0;
     private int _totalOrdersExitedToday = 0;
+    private string? _lastSkipOrVetoReason;
+    private DateTime? _lastSkipOrVetoTimeUtc;
     private readonly SemaphoreSlim _orderExecutionLock = new(1, 1);
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, DateTime> _reEntryCooldowns = new(StringComparer.OrdinalIgnoreCase);
 
@@ -160,10 +162,13 @@ public class AutonomousTradingService : BackgroundService, IAutonomousTradingSer
             return;
         }
 
+        var signalProfile = IndexRegistry.GetProfile(signal.UnderlyingKey);
+
         // Expiry Validation: Strictly trade CURRENT active weekly expiry only (no previous/expired, no next/distant expiries)
         var todayUtc = DateTime.UtcNow.Date;
         if (signal.SelectedExpiry.Date < todayUtc)
         {
+            RecordSkipOrVeto($"[{signalProfile.Symbol}] Past expiry veto: {signal.SelectedInstrumentKey} ({signal.SelectedExpiry:dd-MMM-yyyy})");
             _logger.LogWarning("[AUTO-TRADER EXPIRY VETO] Rejected order for {Symbol}: Expiry {Exp:dd-MMM-yyyy} is in the past.",
                 signal.SelectedInstrumentKey, signal.SelectedExpiry);
             return;
@@ -175,27 +180,30 @@ public class AutonomousTradingService : BackgroundService, IAutonomousTradingSer
             DateTime.UtcNow < cooldownExpiry)
         {
             var remaining = (cooldownExpiry - DateTime.UtcNow).TotalMinutes;
+            RecordSkipOrVeto($"[{signalProfile.Symbol}] Contract cooldown ({remaining:F1}m left): {signal.SelectedInstrumentKey}");
             _logger.LogWarning("[AUTO-TRADER RE-ENTRY COOLDOWN VETO] Rejected {Direction} for {Symbol}: Cooldown active for another {Mins:F1} minutes following recent exit.",
                 signal.Direction, signal.SelectedInstrumentKey, remaining);
             return;
         }
 
-        var dirStrikeKey = $"{signal.SelectedOptionType}_{signal.SelectedStrike:F0}";
+        var dirStrikeKey = $"{signalProfile.UnderlyingKey}_{signal.SelectedOptionType}_{signal.SelectedStrike:F0}";
         if (_reEntryCooldowns.TryGetValue(dirStrikeKey, out var dirCooldownExpiry) &&
             DateTime.UtcNow < dirCooldownExpiry)
         {
             var remaining = (dirCooldownExpiry - DateTime.UtcNow).TotalMinutes;
+            RecordSkipOrVeto($"[{signalProfile.Symbol}] Strike cooldown ({remaining:F1}m left): {signal.SelectedStrike:F0} {signal.SelectedOptionType}");
             _logger.LogWarning("[AUTO-TRADER RE-ENTRY COOLDOWN VETO] Rejected {Direction} for Strike {Strike}: Cooldown active for another {Mins:F1} minutes following recent exit.",
                 signal.Direction, signal.SelectedStrike, remaining);
             return;
         }
 
         // Index Direction Cooldown: Enforce 5-minute lockout on same index direction (e.g. NIFTY_CE) to prevent strike-hopping
-        var indexDirKey = $"{signal.UnderlyingKey}_{signal.SelectedOptionType}";
+        var indexDirKey = $"{signalProfile.UnderlyingKey}_{signal.SelectedOptionType}";
         if (_reEntryCooldowns.TryGetValue(indexDirKey, out var indexCooldownExpiry) &&
             DateTime.UtcNow < indexCooldownExpiry)
         {
             var remaining = (indexCooldownExpiry - DateTime.UtcNow).TotalMinutes;
+            RecordSkipOrVeto($"[{signalProfile.Symbol}] Index direction cooldown ({remaining:F1}m left): {signal.SelectedOptionType}");
             _logger.LogWarning("[AUTO-TRADER RE-ENTRY COOLDOWN VETO] Rejected {Direction} for {Underlying}: 5-minute post-exit cooling period active for another {Mins:F1} minutes to prevent strike-hopping.",
                 signal.Direction, signal.UnderlyingKey, remaining);
             return;
@@ -206,6 +214,7 @@ public class AutonomousTradingService : BackgroundService, IAutonomousTradingSer
             DateTime.TryParse(activeExpStr, out var activeExp) &&
             signal.SelectedExpiry.Date != activeExp.Date)
         {
+            RecordSkipOrVeto($"[{signalProfile.Symbol}] Expiry mismatch: signal={signal.SelectedExpiry:dd-MMM-yyyy} vs active={activeExp:dd-MMM-yyyy}");
             _logger.LogWarning("[AUTO-TRADER EXPIRY VETO] Rejected order for {Symbol}: Expiry {Exp:dd-MMM-yyyy} does not match current active weekly expiry {ActiveExp:dd-MMM-yyyy} for {Underlying}. Non-current expiries are strictly disabled.",
                 signal.SelectedInstrumentKey, signal.SelectedExpiry, activeExp, signal.UnderlyingKey);
             return;
@@ -271,8 +280,9 @@ public class AutonomousTradingService : BackgroundService, IAutonomousTradingSer
             var riskValidation = await _riskService.ValidatePreTradeAsync(signal);
             if (!riskValidation.IsApproved)
             {
-                _logger.LogWarning("[AUTO-TRADER RISK VETO] Order rejected: {Reasons}",
-                    string.Join("; ", riskValidation.VetoReasons));
+                var reasonsText = string.Join("; ", riskValidation.VetoReasons);
+                RecordSkipOrVeto($"[{signalProfile.Symbol}] Risk veto: {reasonsText}");
+                _logger.LogWarning("[AUTO-TRADER RISK VETO] Order rejected: {Reasons}", reasonsText);
                 return;
             }
 
@@ -309,11 +319,13 @@ public class AutonomousTradingService : BackgroundService, IAutonomousTradingSer
             }
             else
             {
+                RecordSkipOrVeto($"[{signalProfile.Symbol}] Execution failed: {execResult.Message}");
                 _logger.LogWarning("[AUTO-TRADER ORDER FAILED] Could not fill order: {Message}", execResult.Message);
             }
         }
         catch (Exception ex)
         {
+            RecordSkipOrVeto($"[{signalProfile.Symbol}] Exception: {ex.GetType().Name}: {ex.Message}");
             _logger.LogError(ex, "Error auto-punching order for signal {SignalId}", signal.Id);
         }
         finally
@@ -578,17 +590,17 @@ public class AutonomousTradingService : BackgroundService, IAutonomousTradingSer
         _totalOrdersExitedToday++;
 
         // Enforce 15-minute re-entry cooldown on the closed contract and strike
+        var profile = IndexRegistry.GetProfile(trade.TradingSymbol ?? trade.InstrumentKey);
         var cooldownUntil = DateTime.UtcNow.AddMinutes(15);
         if (!string.IsNullOrWhiteSpace(trade.InstrumentKey))
         {
             _reEntryCooldowns[trade.InstrumentKey] = cooldownUntil;
         }
-        var dirStrikeKey = $"{trade.OptionType}_{trade.StrikePrice:F0}";
+        var dirStrikeKey = $"{profile.UnderlyingKey}_{trade.OptionType}_{trade.StrikePrice:F0}";
         _reEntryCooldowns[dirStrikeKey] = cooldownUntil;
 
         // Enforce 5-minute directional cooldown across the ENTIRE underlying index (e.g. NIFTY_CE)
         // Prevents "strike-hopping" (exiting 25900 CE on a pullback and immediately buying 25950 CE during the same pullback)
-        var profile = IndexRegistry.GetProfile(trade.TradingSymbol ?? trade.InstrumentKey);
         var indexDirKey = $"{profile.UnderlyingKey}_{trade.OptionType}";
         _reEntryCooldowns[indexDirKey] = DateTime.UtcNow.AddMinutes(5);
 
@@ -665,8 +677,16 @@ public class AutonomousTradingService : BackgroundService, IAutonomousTradingSer
             TotalOrdersPunchedToday = _totalOrdersPunchedToday,
             TotalOrdersExitedToday = _totalOrdersExitedToday,
             ActivePositionsCount = _paperEngine.GetOpenPositionsAsync().GetAwaiter().GetResult().Count,
-            StatusMessage = IsEnabled ? "Autonomous Trader Active (Simulated Paper Execution)" : "Autonomous Trader Paused"
+            StatusMessage = IsEnabled ? "Autonomous Trader Active (Simulated Paper Execution)" : "Autonomous Trader Paused",
+            LastSkipOrVetoReason = _lastSkipOrVetoReason,
+            LastSkipOrVetoTimeUtc = _lastSkipOrVetoTimeUtc
         };
+    }
+
+    private void RecordSkipOrVeto(string reason)
+    {
+        _lastSkipOrVetoReason = reason;
+        _lastSkipOrVetoTimeUtc = DateTime.UtcNow;
     }
 
     public async Task<OrderExecutionResult> ForceTriggerSignalAndExecuteAsync(ForceSignalExecutionRequest request, CancellationToken ct = default)

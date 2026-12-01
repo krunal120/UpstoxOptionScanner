@@ -101,9 +101,10 @@ public class PaperTradingEngine : IPaperTradingEngine
             executedPrice, executedPrice, quantity, _riskOptions.BrokeragePerOrder);
 
         // 3. Create and Save PaperOrder
+        var indexSymbol = IndexRegistry.GetProfile(signal.UnderlyingKey).Symbol;
         string tradingSymbol = !string.IsNullOrEmpty(signal.SelectedInstrumentKey) && signal.SelectedStrike > 0
-            ? $"NIFTY {signal.SelectedExpiry:dd MMM} {signal.SelectedStrike:0} {signal.SelectedOptionType}".ToUpperInvariant()
-            : (signal.Direction.ToString().Contains("Ce") ? "NIFTY CE" : "NIFTY PE");
+            ? $"{indexSymbol} {signal.SelectedExpiry:dd MMM} {signal.SelectedStrike:0} {signal.SelectedOptionType}".ToUpperInvariant()
+            : (signal.Direction.ToString().Contains("Ce") ? $"{indexSymbol} CE" : $"{indexSymbol} PE");
 
         var order = new PaperOrder
         {
@@ -124,20 +125,20 @@ public class PaperTradingEngine : IPaperTradingEngine
             ExecutedTimeUtc = DateTime.UtcNow
         };
 
-        // 4. Create and Save PaperPosition with Strict Intraday Risk Bounds
-        // For option buying, technical risk must NEVER exceed 15% of premium (or 25 pts max) to prevent oversized drawdowns
+        // 4. Create and Save PaperPosition with Pure Percentage Intraday Risk Bounds (12% - 15% across all indices)
+        decimal minRisk = Math.Max(2m, Math.Round(executedPrice * 0.12m, 2)); // 12% floor (gives trade room to breathe)
+        decimal maxRisk = Math.Max(minRisk, Math.Round(executedPrice * 0.15m, 2)); // 15% ceiling (caps loss regardless of index premium scale)
         decimal technicalRisk = (signal.StopLossPremium > 0m && signal.StopLossPremium < executedPrice)
             ? (executedPrice - signal.StopLossPremium)
-            : Math.Clamp(executedPrice * 0.12m, 12m, 20m);
+            : minRisk;
 
-        // Strict clamp: Min 8% / 8 pts, Max 15% / 25 pts (Max loss capped at ~₹1,200 - ₹1,600 per lot)
-        decimal boundedRisk = Math.Clamp(technicalRisk, Math.Max(8m, executedPrice * 0.08m), Math.Min(25m, Math.Max(15m, executedPrice * 0.15m)));
+        decimal boundedRisk = Math.Clamp(technicalRisk, minRisk, maxRisk);
+        decimal initialStopLoss = Math.Max(0.50m, Math.Round(executedPrice - boundedRisk, 2));
 
-        decimal initialStopLoss = Math.Round(executedPrice - boundedRisk, 2);
-
-        decimal target1 = signal.Target1Premium > (executedPrice + 5m)
-            ? signal.Target1Premium
-            : Math.Round(executedPrice + (boundedRisk * 2.0m), 2);
+        decimal minTarget = Math.Round(executedPrice + (boundedRisk * 2.0m), 2);
+        decimal target1 = signal.Target1Premium > (executedPrice + Math.Max(2m, executedPrice * 0.05m))
+            ? Math.Max(signal.Target1Premium, minTarget)
+            : minTarget;
 
         var position = new PaperPosition
         {

@@ -124,18 +124,27 @@ public class MegaBullService : IMegaBullService
             if (_symbolToToken.TryGetValue(cleanSymbol, out token)) return token;
         }
 
-        // 2. Structured key match (e.g. "23NOV_25500_CE", "23Nov_25500_CE")
+        var indexPrefix = tradingSymbol.StartsWith("BANKNIFTY", StringComparison.OrdinalIgnoreCase)
+            ? "BANKNIFTY"
+            : tradingSymbol.StartsWith("SENSEX", StringComparison.OrdinalIgnoreCase)
+                ? "SENSEX"
+                : "NIFTY";
+
+        // 2. Structured key match (index-scoped + legacy NIFTY fallback)
+        var scopedDateKey = $"{indexPrefix}_{expiryDate:ddMMM}_{strikeStr}_{opt}".ToUpperInvariant();
+        if (_keyToToken.TryGetValue(scopedDateKey, out var ts)) return ts;
+
         var dateKey = $"{expiryDate:ddMMM}_{strikeStr}_{opt}";
-        if (_keyToToken.TryGetValue(dateKey, out var t1)) return t1;
+        if (indexPrefix == "NIFTY" && _keyToToken.TryGetValue(dateKey, out var t1)) return t1;
 
         var altDateKey = $"{expiryDate:yyyyMMdd}_{strikeStr}_{opt}";
-        if (_keyToToken.TryGetValue(altDateKey, out var t2)) return t2;
+        if (indexPrefix == "NIFTY" && _keyToToken.TryGetValue(altDateKey, out var t2)) return t2;
 
-        // 3. Exact InstrumentName format: "NIFTY 23 NOV 25500 CE"
-        var formattedName = $"NIFTY {expiryDate:dd MMM} {strikeStr} {opt}".ToUpperInvariant();
+        // 3. Exact InstrumentName format: "{SYMBOL} 23 NOV 25500 CE"
+        var formattedName = $"{indexPrefix} {expiryDate:dd MMM} {strikeStr} {opt}".ToUpperInvariant();
         if (_symbolToToken.TryGetValue(formattedName, out var t3)) return t3;
 
-        var formattedNameTrimmedDay = $"NIFTY {expiryDate:d MMM} {strikeStr} {opt}".ToUpperInvariant();
+        var formattedNameTrimmedDay = $"{indexPrefix} {expiryDate:d MMM} {strikeStr} {opt}".ToUpperInvariant();
         if (_symbolToToken.TryGetValue(formattedNameTrimmedDay, out var t4)) return t4;
 
         // 4. Heuristic search in cached dictionary
@@ -143,7 +152,7 @@ public class MegaBullService : IMegaBullService
         var dayStr = expiryDate.Day.ToString("00");
 
         var match = _symbolToToken.FirstOrDefault(kvp =>
-            kvp.Key.StartsWith("NIFTY", StringComparison.OrdinalIgnoreCase) &&
+            kvp.Key.StartsWith(indexPrefix, StringComparison.OrdinalIgnoreCase) &&
             kvp.Key.EndsWith(opt, StringComparison.OrdinalIgnoreCase) &&
             kvp.Key.Contains(strikeStr) &&
             kvp.Key.Contains(monthStr) &&
@@ -209,13 +218,22 @@ public class MegaBullService : IMegaBullService
                 _symbolToToken[tradingSymbol.Replace(" ", "")] = token;
                 _symbolToToken[instrumentName.Replace(" ", "")] = token;
 
-                // E.g. "NIFTY 23 NOV 25750 CE"
+                // E.g. "NIFTY 23 NOV 25750 CE", "BANKNIFTY 23 NOV 63100 CE", "SENSEX 26 NOV 83000 CE"
                 var nameParts = instrumentName.Split(' ', StringSplitOptions.RemoveEmptyEntries);
-                if (nameParts.Length >= 5 && nameParts[0].Equals("NIFTY", StringComparison.OrdinalIgnoreCase))
+                if (nameParts.Length >= 5 &&
+                    (nameParts[0].Equals("NIFTY", StringComparison.OrdinalIgnoreCase) ||
+                     nameParts[0].Equals("BANKNIFTY", StringComparison.OrdinalIgnoreCase) ||
+                     nameParts[0].Equals("SENSEX", StringComparison.OrdinalIgnoreCase)))
                 {
-                    // "23" "NOV" "25750" "CE"
-                    var key = $"{nameParts[1]}{nameParts[2]}_{nameParts[3]}_{nameParts[4]}"; // "23NOV_25750_CE"
-                    _keyToToken[key] = token;
+                    var sym = nameParts[0].ToUpperInvariant();
+                    var scopedKey = $"{sym}_{nameParts[1]}{nameParts[2]}_{nameParts[3]}_{nameParts[4]}".ToUpperInvariant();
+                    _keyToToken[scopedKey] = token;
+
+                    if (sym == "NIFTY")
+                    {
+                        var key = $"{nameParts[1]}{nameParts[2]}_{nameParts[3]}_{nameParts[4]}"; // "23NOV_25750_CE"
+                        _keyToToken[key] = token;
+                    }
                 }
             }
 

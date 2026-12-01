@@ -155,7 +155,8 @@ public class SubscriptionManager : ISubscriptionManager
             return state.CurrentExpiry;
         }
 
-        return _currentExpiry;
+        // Only fall back to NIFTY's global expiry for NIFTY itself; never cross-contaminate SENSEX or BANKNIFTY
+        return profile.UnderlyingKey == NiftyIndexKey ? _currentExpiry : string.Empty;
     }
 
     private async Task UpdateAtmSubscriptionsInternalAsync(string underlyingKey, decimal spotPrice, CancellationToken ct)

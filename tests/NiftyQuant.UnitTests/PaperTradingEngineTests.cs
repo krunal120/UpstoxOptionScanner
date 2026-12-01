@@ -536,13 +536,14 @@ public class PaperTradingEngineTests : IDisposable
         var signal = new StrategySignal
         {
             Id = Guid.NewGuid(),
+            UnderlyingKey = IndexRegistry.Nifty50Key,
             Direction = SignalDirection.BuyCe,
             SelectedInstrumentKey = "NSE_FO|64473",
             SelectedStrike = 25500m,
             SelectedOptionType = OptionType.CE,
             SelectedExpiry = new DateTime(2026, 11, 23),
             EntryPremium = 60.0m,
-            StopLossPremium = 48.0m,
+            StopLossPremium = 51.0m, // 15% max risk cap
             Target1Premium = 120.0m,
             RecommendedQuantity = 65,
             Confidence = 80m
@@ -557,9 +558,71 @@ public class PaperTradingEngineTests : IDisposable
         result.TradingSymbol.Should().Be("NIFTY 23 NOV 25500 CE");
         result.OptionType.Should().Be(OptionType.CE);
         result.StrikePrice.Should().Be(25500m);
-        result.StopLossPrice.Should().Be(48.0m);
+        result.StopLossPrice.Should().Be(51.0m);
         result.TargetPrice.Should().Be(120.0m);
         result.Quantity.Should().Be(65);
+    }
+
+    [Fact]
+    public async Task ExecuteSignalAsync_HighPremiumSensexOption_UsesPercentageBoundsAndSensexSymbol()
+    {
+        var signal = new StrategySignal
+        {
+            Id = Guid.NewGuid(),
+            UnderlyingKey = IndexRegistry.SensexKey,
+            Direction = SignalDirection.StrongBuyCe,
+            SelectedInstrumentKey = "BSE_FO|825419",
+            SelectedStrike = 84800m,
+            SelectedOptionType = OptionType.CE,
+            SelectedExpiry = new DateTime(2026, 12, 3),
+            EntryPremium = 550.0m,
+            StopLossPremium = 478.5m, // 13% risk = 71.5 pts
+            Target1Premium = 693.0m,  // 1:2 R:R
+            RecommendedQuantity = 20,
+            LotSize = 20,
+            Confidence = 90m
+        };
+
+        _riskServiceMock.Setup(r => r.ValidatePreTradeAsync(It.IsAny<StrategySignal>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new PreTradeRiskValidationResult { IsApproved = true, AllocatedQuantity = 20, LotSize = 20 });
+
+        var result = await _paperEngine.ExecuteSignalAsync(signal, simulateSlippage: false);
+
+        result.IsSuccess.Should().BeTrue();
+        result.TradingSymbol.Should().Be("SENSEX 03 DEC 84800 CE");
+        result.Quantity.Should().Be(20);
+        result.StopLossPrice.Should().Be(478.5m);
+        result.TargetPrice.Should().Be(693.0m);
+    }
+
+    [Fact]
+    public async Task ExecuteSignalAsync_LowPremiumOptionWithWideSignalStopLoss_CapsRiskAt15Percent()
+    {
+        var signal = new StrategySignal
+        {
+            Id = Guid.NewGuid(),
+            UnderlyingKey = IndexRegistry.Nifty50Key,
+            Direction = SignalDirection.BuyPe,
+            SelectedInstrumentKey = "NSE_FO|47894",
+            SelectedStrike = 25950m,
+            SelectedOptionType = OptionType.PE,
+            SelectedExpiry = new DateTime(2026, 12, 1),
+            EntryPremium = 60.0m,
+            StopLossPremium = 45.0m, // 25% wide SL should be capped to 15% (9 pts -> 51.0)
+            Target1Premium = 85.0m,
+            RecommendedQuantity = 65,
+            LotSize = 65,
+            Confidence = 70m
+        };
+
+        _riskServiceMock.Setup(r => r.ValidatePreTradeAsync(It.IsAny<StrategySignal>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new PreTradeRiskValidationResult { IsApproved = true, AllocatedQuantity = 65, LotSize = 65 });
+
+        var result = await _paperEngine.ExecuteSignalAsync(signal, simulateSlippage: false);
+
+        result.IsSuccess.Should().BeTrue();
+        result.StopLossPrice.Should().Be(51.0m);
+        result.TargetPrice.Should().Be(85.0m);
     }
 
     [Fact]
