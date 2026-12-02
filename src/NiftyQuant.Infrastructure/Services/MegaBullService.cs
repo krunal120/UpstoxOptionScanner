@@ -10,6 +10,8 @@ namespace NiftyQuant.Infrastructure.Services;
 
 public class MegaBullService : IMegaBullService
 {
+    private const string InstrumentsCsvUrl = "https://megabull-open.s3.us-east-1.amazonaws.com/Instrument-default.csv";
+
     private readonly HttpClient _httpClient;
     private readonly MegaBullOptions _options;
     private readonly ILogger<MegaBullService> _logger;
@@ -17,6 +19,8 @@ public class MegaBullService : IMegaBullService
     private readonly ConcurrentDictionary<string, string> _symbolToToken = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, string> _keyToToken = new(StringComparer.OrdinalIgnoreCase);
     private bool _isLoaded = false;
+    private DateTime _lastLoadedDateUtc = DateTime.MinValue;
+    private DateTime _lastRefreshAttemptUtc = DateTime.MinValue;
     private readonly SemaphoreSlim _loadLock = new(1, 1);
 
     public bool IsEnabled => _options.IsEnabled && !string.IsNullOrWhiteSpace(_options.ApiKey);
@@ -44,9 +48,15 @@ public class MegaBullService : IMegaBullService
 
         try
         {
-            await EnsureInstrumentsLoadedAsync(ct);
+            await EnsureInstrumentsLoadedAsync(forceRefresh: false, ct);
 
             var token = ResolveInstrumentToken(tradingSymbol, optionType, strikePrice, expiryDate);
+            if (string.IsNullOrEmpty(token))
+            {
+                await EnsureInstrumentsLoadedAsync(forceRefresh: true, ct);
+                token = ResolveInstrumentToken(tradingSymbol, optionType, strikePrice, expiryDate);
+            }
+
             if (string.IsNullOrEmpty(token))
             {
                 _logger.LogWarning("[MEGABULL] Could not resolve instrument token for {Symbol} Strike={Strike} Type={Type} Exp={Exp:dd-MMM-yyyy}",
@@ -110,7 +120,7 @@ public class MegaBullService : IMegaBullService
         return await PlaceOrderAsync(tradingSymbol, optionType, strikePrice, expiryDate, quantity, "SELL", ct);
     }
 
-    private string? ResolveInstrumentToken(string tradingSymbol, string optionType, decimal strikePrice, DateTime expiryDate)
+    internal string? ResolveInstrumentToken(string tradingSymbol, string optionType, decimal strikePrice, DateTime expiryDate)
     {
         var opt = optionType.Trim().ToUpperInvariant();
         var strikeStr = strikePrice.ToString("F0");
@@ -167,77 +177,66 @@ public class MegaBullService : IMegaBullService
         return null;
     }
 
-    private async Task EnsureInstrumentsLoadedAsync(CancellationToken ct)
+    private async Task EnsureInstrumentsLoadedAsync(bool forceRefresh, CancellationToken ct)
     {
-        if (_isLoaded) return;
+        var todayUtc = DateTime.UtcNow.Date;
+        bool isStaleDay = _isLoaded && _lastLoadedDateUtc < todayUtc;
+        if (_isLoaded && !isStaleDay && !forceRefresh) return;
+        if (forceRefresh && (DateTime.UtcNow - _lastRefreshAttemptUtc) < TimeSpan.FromMinutes(5)) return;
 
         await _loadLock.WaitAsync(ct);
         try
         {
-            if (_isLoaded) return;
+            todayUtc = DateTime.UtcNow.Date;
+            isStaleDay = _isLoaded && _lastLoadedDateUtc < todayUtc;
+            if (_isLoaded && !isStaleDay && !forceRefresh) return;
+            if (forceRefresh && (DateTime.UtcNow - _lastRefreshAttemptUtc) < TimeSpan.FromMinutes(5)) return;
 
+            _lastRefreshAttemptUtc = DateTime.UtcNow;
+
+            // 1. Always fetch live instruments CSV from S3 first so new weekly/monthly expiries are resolved immediately
             string csvContent = string.Empty;
-            var pathsToTry = new[]
+            try
             {
-                Path.Combine(AppContext.BaseDirectory, "megabull_instruments.csv"),
-                Path.Combine(Directory.GetCurrentDirectory(), "megabull_instruments.csv"),
-                Path.Combine(Directory.GetCurrentDirectory(), "src", "NiftyQuant.Api", "megabull_instruments.csv")
-            };
+                _logger.LogInformation("[MEGABULL] Downloading live instruments CSV from S3...");
+                using var client = new HttpClient { Timeout = TimeSpan.FromSeconds(20) };
+                csvContent = await client.GetStringAsync(InstrumentsCsvUrl, ct);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "[MEGABULL] Failed to download live instruments from S3. Falling back to local CSV if present.");
+            }
 
-            foreach (var path in pathsToTry)
+            // 2. Fallback to bundled local CSV only if S3 is unreachable
+            if (string.IsNullOrWhiteSpace(csvContent))
             {
-                if (File.Exists(path))
+                var pathsToTry = new[]
                 {
-                    _logger.LogInformation("[MEGABULL] Loading instruments from local CSV: {Path}", path);
-                    csvContent = await File.ReadAllTextAsync(path, ct);
-                    break;
+                    Path.Combine(AppContext.BaseDirectory, "megabull_instruments.csv"),
+                    Path.Combine(Directory.GetCurrentDirectory(), "megabull_instruments.csv"),
+                    Path.Combine(Directory.GetCurrentDirectory(), "src", "NiftyQuant.Api", "megabull_instruments.csv")
+                };
+
+                foreach (var path in pathsToTry)
+                {
+                    if (File.Exists(path))
+                    {
+                        _logger.LogInformation("[MEGABULL] Loading instruments from local fallback CSV: {Path}", path);
+                        csvContent = await File.ReadAllTextAsync(path, ct);
+                        break;
+                    }
                 }
             }
 
             if (string.IsNullOrWhiteSpace(csvContent))
             {
-                _logger.LogInformation("[MEGABULL] Local instruments CSV not found. Downloading from S3...");
-                using var client = new HttpClient { Timeout = TimeSpan.FromSeconds(15) };
-                csvContent = await client.GetStringAsync("https://megabull-open.s3.us-east-1.amazonaws.com/Instrument-default.csv", ct);
+                _logger.LogWarning("[MEGABULL] Both S3 download and local fallback CSV returned empty content.");
+                return;
             }
 
-            using var reader = new StringReader(csvContent);
-            string? line;
-            while ((line = await reader.ReadLineAsync(ct)) != null)
-            {
-                if (string.IsNullOrWhiteSpace(line)) continue;
-                var parts = line.Split(',');
-                if (parts.Length < 3) continue;
-
-                var tradingSymbol = parts[0].Trim('"');
-                var instrumentName = parts[1].Trim('"');
-                var token = parts[2].Trim('"');
-
-                _symbolToToken[tradingSymbol] = token;
-                _symbolToToken[instrumentName] = token;
-                _symbolToToken[tradingSymbol.Replace(" ", "")] = token;
-                _symbolToToken[instrumentName.Replace(" ", "")] = token;
-
-                // E.g. "NIFTY 23 NOV 25750 CE", "BANKNIFTY 23 NOV 63100 CE", "SENSEX 26 NOV 83000 CE"
-                var nameParts = instrumentName.Split(' ', StringSplitOptions.RemoveEmptyEntries);
-                if (nameParts.Length >= 5 &&
-                    (nameParts[0].Equals("NIFTY", StringComparison.OrdinalIgnoreCase) ||
-                     nameParts[0].Equals("BANKNIFTY", StringComparison.OrdinalIgnoreCase) ||
-                     nameParts[0].Equals("SENSEX", StringComparison.OrdinalIgnoreCase)))
-                {
-                    var sym = nameParts[0].ToUpperInvariant();
-                    var scopedKey = $"{sym}_{nameParts[1]}{nameParts[2]}_{nameParts[3]}_{nameParts[4]}".ToUpperInvariant();
-                    _keyToToken[scopedKey] = token;
-
-                    if (sym == "NIFTY")
-                    {
-                        var key = $"{nameParts[1]}{nameParts[2]}_{nameParts[3]}_{nameParts[4]}"; // "23NOV_25750_CE"
-                        _keyToToken[key] = token;
-                    }
-                }
-            }
-
+            LoadInstrumentsFromCsv(csvContent);
             _isLoaded = true;
+            _lastLoadedDateUtc = todayUtc;
             _logger.LogInformation("[MEGABULL] Loaded {Count} instruments into lookup cache", _symbolToToken.Count);
         }
         catch (Exception ex)
@@ -247,6 +246,49 @@ public class MegaBullService : IMegaBullService
         finally
         {
             _loadLock.Release();
+        }
+    }
+
+    internal void LoadInstrumentsFromCsv(string csvContent)
+    {
+        if (string.IsNullOrWhiteSpace(csvContent)) return;
+
+        using var reader = new StringReader(csvContent);
+        string? line;
+        while ((line = reader.ReadLine()) != null)
+        {
+            if (string.IsNullOrWhiteSpace(line)) continue;
+            var parts = line.Split(',');
+            if (parts.Length < 3) continue;
+
+            var tradingSymbol = parts[0].Trim('"', '\r', ' ', '\t');
+            var instrumentName = parts[1].Trim('"', '\r', ' ', '\t');
+            var token = parts[2].Trim('"', '\r', ' ', '\t');
+
+            if (string.IsNullOrEmpty(token)) continue;
+
+            _symbolToToken[tradingSymbol] = token;
+            _symbolToToken[instrumentName] = token;
+            _symbolToToken[tradingSymbol.Replace(" ", "")] = token;
+            _symbolToToken[instrumentName.Replace(" ", "")] = token;
+
+            // E.g. "NIFTY 08 DEC 25900 CE", "BANKNIFTY 29 DEC 64000 PE", "SENSEX 03 DEC 84500 PE"
+            var nameParts = instrumentName.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+            if (nameParts.Length >= 5 &&
+                (nameParts[0].Equals("NIFTY", StringComparison.OrdinalIgnoreCase) ||
+                 nameParts[0].Equals("BANKNIFTY", StringComparison.OrdinalIgnoreCase) ||
+                 nameParts[0].Equals("SENSEX", StringComparison.OrdinalIgnoreCase)))
+            {
+                var sym = nameParts[0].ToUpperInvariant();
+                var scopedKey = $"{sym}_{nameParts[1]}{nameParts[2]}_{nameParts[3]}_{nameParts[4]}".ToUpperInvariant();
+                _keyToToken[scopedKey] = token;
+
+                if (sym == "NIFTY")
+                {
+                    var key = $"{nameParts[1]}{nameParts[2]}_{nameParts[3]}_{nameParts[4]}"; // "08DEC_25900_CE"
+                    _keyToToken[key] = token;
+                }
+            }
         }
     }
 }

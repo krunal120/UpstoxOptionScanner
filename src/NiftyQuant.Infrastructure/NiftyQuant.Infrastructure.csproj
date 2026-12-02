@@ -36,4 +36,8 @@
     <Nullable>enable</Nullable>
   </PropertyGroup>
 
+  <ItemGroup>
+    <InternalsVisibleTo Include="NiftyQuant.UnitTests" />
+  </ItemGroup>
+
 </Project>

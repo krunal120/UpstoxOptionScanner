@@ -22,6 +22,7 @@ public class MarketFeedService : BackgroundService
 
     private long _tickCount = 0;
     private DateTime _lastSnapshotTime = DateTime.MinValue;
+    private DateTime _lastExpiryRolloverCheckUtc = DateTime.MinValue;
     private bool _hasWarnedAboutToken = false;
 
     public MarketFeedService(
@@ -96,6 +97,32 @@ public class MarketFeedService : BackgroundService
                 if (_webSocketClient.IsConnected && (DateTime.UtcNow - _lastSnapshotTime).TotalSeconds >= 60)
                 {
                     _lastSnapshotTime = DateTime.UtcNow;
+
+                    // Daily expiry rollover guard: if any index still holds a past expiry (< today UTC), re-initialize subscriptions
+                    var todayUtc = DateTime.UtcNow.Date;
+                    bool hasExpiredActiveExpiry = IndexRegistry.SupportedIndices
+                        .Where(p => p.IsEnabled)
+                        .Any(p =>
+                        {
+                            var exp = _subscriptionManager.GetCurrentExpiry(p.UnderlyingKey);
+                            return string.IsNullOrWhiteSpace(exp) ||
+                                   (DateTime.TryParse(exp, out var expDt) && expDt.Date < todayUtc);
+                        });
+
+                    if (hasExpiredActiveExpiry && (DateTime.UtcNow - _lastExpiryRolloverCheckUtc) >= TimeSpan.FromMinutes(5))
+                    {
+                        _lastExpiryRolloverCheckUtc = DateTime.UtcNow;
+                        try
+                        {
+                            _logger.LogInformation("[Upstox WebSocket] Detected expired or missing index expiry; refreshing active option contracts and subscriptions...");
+                            await _subscriptionManager.InitializeAsync(stoppingToken);
+                        }
+                        catch (Exception ex)
+                        {
+                            _logger.LogWarning(ex, "[Upstox WebSocket] Expiry rollover refresh failed; will retry.");
+                        }
+                    }
+
                     foreach (var profile in IndexRegistry.SupportedIndices.Where(p => p.IsEnabled))
                     {
                         try
