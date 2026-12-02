@@ -88,35 +88,41 @@ public class TrendFollowingStrategyEvaluator : IStrategyEvaluator
                 }
                 else
                 {
+                    bullScore -= 25m;
                     bullReasons.Add(new SignalReasonDto 
                     { 
                         Category = "VolumeBreadth", 
-                        ScoreContribution = 0m, 
-                        Description = $"Price {spot:F1} is below intraday VWAP {vwap:F1} (Lack of bullish VWAP confirmation)." 
+                        ScoreContribution = -25m, 
+                        Description = $"Price {spot:F1} is below intraday VWAP {vwap:F1} (VWAP resistance blocks CE trend entry)." 
                     });
                 }
             }
 
-            // 3. Supertrend Agreement
+            // 3. Supertrend Agreement & Counter-Trend Guard
             if (snap15m.SupertrendIsBullish == true && snap5m.SupertrendIsBullish == true)
             {
                 bullScore += 20m;
                 bullReasons.Add(new SignalReasonDto { Category = "Trend", ScoreContribution = 20m, Description = "Multi-timeframe Supertrend (15m & 5m) is firmly Bullish." });
             }
+            else if (snap5m.SupertrendIsBullish == false)
+            {
+                bullScore -= 20m;
+                bullReasons.Add(new SignalReasonDto { Category = "Trend", ScoreContribution = -20m, Description = "5m Supertrend has flipped Bearish against CE trend." });
+            }
 
-            // 4. Momentum (RSI Sweet Spot vs Overbought Exhaustion)
+            // 4. Momentum (RSI Sweet Spot vs Neutral/Overbought Exhaustion)
             if (snap5m.Rsi14.HasValue)
             {
                 var rsi = snap5m.Rsi14.Value;
-                if (rsi >= 50m && rsi <= 63m)
+                if (rsi >= 53m && rsi <= 64m)
                 {
                     bullScore += 15m;
                     bullReasons.Add(new SignalReasonDto { Category = "Momentum", ScoreContribution = 15m, Description = $"5m RSI is in optimal bullish momentum zone: {rsi:F1}." });
                 }
-                else if (rsi > 63m && rsi <= 66m)
+                else if ((rsi >= 50m && rsi < 53m) || (rsi > 64m && rsi <= 66m))
                 {
                     bullScore += 5m;
-                    bullReasons.Add(new SignalReasonDto { Category = "Momentum", ScoreContribution = 5m, Description = $"5m RSI is mildly extended: {rsi:F1}." });
+                    bullReasons.Add(new SignalReasonDto { Category = "Momentum", ScoreContribution = 5m, Description = $"5m RSI is borderline ({rsi:F1})." });
                 }
                 else if (rsi > 66m)
                 {
@@ -220,35 +226,41 @@ public class TrendFollowingStrategyEvaluator : IStrategyEvaluator
                 }
                 else
                 {
+                    bearScore -= 25m;
                     bearReasons.Add(new SignalReasonDto 
                     { 
                         Category = "VolumeBreadth", 
-                        ScoreContribution = 0m, 
-                        Description = $"Price {spot:F1} is above intraday VWAP {vwap:F1} (Lack of bearish VWAP confirmation)." 
+                        ScoreContribution = -25m, 
+                        Description = $"Price {spot:F1} is above intraday VWAP {vwap:F1} (VWAP support blocks PE trend entry)." 
                     });
                 }
             }
 
-            // 3. Supertrend Agreement
+            // 3. Supertrend Agreement & Counter-Trend Guard
             if (snap15m.SupertrendIsBullish == false && snap5m.SupertrendIsBullish == false)
             {
                 bearScore += 20m;
                 bearReasons.Add(new SignalReasonDto { Category = "Trend", ScoreContribution = 20m, Description = "Multi-timeframe Supertrend (15m & 5m) is firmly Bearish." });
             }
+            else if (snap5m.SupertrendIsBullish == true)
+            {
+                bearScore -= 20m;
+                bearReasons.Add(new SignalReasonDto { Category = "Trend", ScoreContribution = -20m, Description = "5m Supertrend has flipped Bullish against PE trend." });
+            }
 
-            // 4. Momentum (RSI Sweet Spot vs Oversold Exhaustion)
+            // 4. Momentum (RSI Sweet Spot vs Neutral/Oversold Exhaustion)
             if (snap5m.Rsi14.HasValue)
             {
                 var rsi = snap5m.Rsi14.Value;
-                if (rsi >= 37m && rsi <= 50m)
+                if (rsi >= 36m && rsi <= 47m)
                 {
                     bearScore += 15m;
                     bearReasons.Add(new SignalReasonDto { Category = "Momentum", ScoreContribution = 15m, Description = $"5m RSI is in optimal bearish breakdown zone: {rsi:F1}." });
                 }
-                else if (rsi >= 34m && rsi < 37m)
+                else if ((rsi > 47m && rsi <= 50m) || (rsi >= 34m && rsi < 36m))
                 {
                     bearScore += 5m;
-                    bearReasons.Add(new SignalReasonDto { Category = "Momentum", ScoreContribution = 5m, Description = $"5m RSI is mildly oversold: {rsi:F1}." });
+                    bearReasons.Add(new SignalReasonDto { Category = "Momentum", ScoreContribution = 5m, Description = $"5m RSI is borderline ({rsi:F1})." });
                 }
                 else if (rsi < 34m)
                 {

@@ -286,6 +286,49 @@ public class AutonomousTradingService : BackgroundService, IAutonomousTradingSer
                 return;
             }
 
+            // Oversized Single-Lot Risk Guard (protects smaller accounts from Bank Nifty monthly 1-lot risk > entire daily loss limit)
+            var dailyStatus = await _riskService.GetDailyRiskStatusAsync();
+            decimal minSingleLotRisk = Math.Round(signalProfile.LotSize * Math.Max(2m, signal.EntryPremium * 0.12m), 2);
+            if (dailyStatus.DailyLossLimit > 0m && minSingleLotRisk > dailyStatus.DailyLossLimit)
+            {
+                var riskMsg = $"[{signalProfile.Symbol}] Oversized 1-lot risk veto: Min 12% SL risk ₹{minSingleLotRisk:F0} exceeds daily loss limit ₹{dailyStatus.DailyLossLimit:F0}";
+                RecordSkipOrVeto(riskMsg);
+                _logger.LogWarning("[AUTO-TRADER RISK VETO] {Reason}", riskMsg);
+                return;
+            }
+
+            // Live Option Quote Re-Anchor & Stale Snapshot Drift Guard (never buy at a 60s-old snapshot price if market has already moved)
+            try
+            {
+                var liveOptionQuote = await _upstoxClient.GetMarketQuoteAsync(signal.SelectedInstrumentKey);
+                if (liveOptionQuote != null && liveOptionQuote.LastPrice > 0m && signal.EntryPremium > 0m)
+                {
+                    decimal liveLtp = liveOptionQuote.LastPrice;
+                    decimal driftPct = Math.Round(((liveLtp - signal.EntryPremium) / signal.EntryPremium) * 100m, 2);
+
+                    if (liveLtp <= signal.StopLossPremium || driftPct <= -4.0m || driftPct >= 10.0m)
+                    {
+                        var driftMsg = $"[{signalProfile.Symbol}] Stale snapshot drift veto for {signal.SelectedInstrumentKey}: Snapshot ₹{signal.EntryPremium:F2} vs Live ₹{liveLtp:F2} ({driftPct:+0.0;-0.0}%)";
+                        RecordSkipOrVeto(driftMsg);
+                        _logger.LogWarning("[AUTO-TRADER DRIFT VETO] {Reason}", driftMsg);
+                        return;
+                    }
+
+                    // Re-anchor entry, SL (12%-15%), and targets (1:2 / 1:3) to real-time live LTP
+                    decimal riskRatio = Math.Clamp((signal.EntryPremium - signal.StopLossPremium) / signal.EntryPremium, 0.12m, 0.15m);
+                    decimal liveRisk = Math.Max(2m, Math.Round(liveLtp * riskRatio, 2));
+                    signal.EntryPremium = liveLtp;
+                    signal.StopLossPremium = Math.Max(0.50m, Math.Round(liveLtp - liveRisk, 2));
+                    signal.Target1Premium = Math.Round(liveLtp + (liveRisk * 2.0m), 2);
+                    signal.Target2Premium = Math.Round(liveLtp + (liveRisk * 3.0m), 2);
+                    signal.RiskAmount = Math.Round(liveRisk * signalProfile.LotSize, 2);
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "Live option quote check failed for {Key}; proceeding with snapshot LTP.", signal.SelectedInstrumentKey);
+            }
+
             // Punch the order automatically
             _logger.LogInformation("[AUTO-TRADER PUNCHING ORDER] Initiating BUY for {Symbol} | Direction: {Dir} | Confidence: {Conf}% | Entry: ₹{Entry} | SL: ₹{SL} | Target: ₹{Tgt}",
                 signal.SelectedInstrumentKey, signal.Direction, signal.Confidence, signal.EntryPremium, signal.StopLossPremium, signal.Target1Premium);
@@ -440,9 +483,13 @@ public class AutonomousTradingService : BackgroundService, IAutonomousTradingSer
         DateTime todayUtc = DateTime.UtcNow.Date;
         var todayCandles = candles1m.Where(c => c.CandleTimeUtc.Date == todayUtc).ToList();
 
-        decimal currentSpot = snapshot?.UnderlyingPrice > 0m
-            ? snapshot.UnderlyingPrice
-            : (candles1m.Count > 0 ? candles1m[^1].Close : 25500m);
+        // Prefer live 1m WebSocket candle close over 60-second-old option snapshot spot price
+        decimal liveCandleSpot = todayCandles.Count > 0 && todayCandles[^1].Close > 0m ? todayCandles[^1].Close : 0m;
+        decimal currentSpot = liveCandleSpot > 0m
+            ? liveCandleSpot
+            : (snapshot?.UnderlyingPrice > 0m
+                ? snapshot.UnderlyingPrice
+                : (candles1m.Count > 0 ? candles1m[^1].Close : 25500m));
 
         decimal intradayHigh = todayCandles.Count > 0 ? todayCandles.Max(c => c.High) : currentSpot;
         decimal intradayLow = todayCandles.Count > 0 ? todayCandles.Min(c => c.Low) : currentSpot;

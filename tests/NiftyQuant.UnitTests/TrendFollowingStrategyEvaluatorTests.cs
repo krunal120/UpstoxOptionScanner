@@ -334,4 +334,52 @@ public class TrendFollowingStrategyEvaluatorTests
         result.HasSignal.Should().BeFalse();
         result.Reasons.Should().Contain(r => r.Description.Contains("No-Chase Warning") && r.Description.Contains("Bank Nifty"));
     }
+
+    [Fact]
+    public void Evaluate_WhenSpotIsAboveVwapAnd5mSupertrendIsBullish_RejectsBearishPutEntry()
+    {
+        // Regression test for 02-Dec-2026 Sensex PE loss: 15m EMA & PCR were bearish,
+        // but spot had already reclaimed VWAP and 5m Supertrend was not bearish.
+        var regime = new MarketRegimeResult
+        {
+            Regime = MarketRegimeType.StrongBearish,
+            TrendAllowedBullish = false,
+            TrendAllowedBearish = true
+        };
+
+        var context = new StrategyAnalysisContext
+        {
+            UnderlyingKey = "BSE_INDEX|SENSEX",
+            CurrentPrice = 83497.2m,
+            MultiTimeframeState = new MultiTimeframeIndicatorState
+            {
+                Timeframe15m = new IndicatorSnapshotDto
+                {
+                    Ema9 = 83520m,
+                    Ema21 = 83600m,
+                    SupertrendIsBullish = false,
+                    Adx14 = 28m
+                },
+                Timeframe5m = new IndicatorSnapshotDto
+                {
+                    Ema9 = 83470m,
+                    Ema21 = 83480m,
+                    Vwap = 83453.5m, // Spot is ABOVE VWAP
+                    SupertrendIsBullish = true, // 5m flipped bullish
+                    Rsi14 = 49.0m
+                }
+            },
+            OptionsReport = new OptionsIntelligenceReportDto
+            {
+                OptionsSentimentScore = -25,
+                PcrAnalysis = new PcrAnalysisDto { PcrOi = 0.76m }
+            }
+        };
+
+        var result = _evaluator.Evaluate(context, regime);
+
+        result.HasSignal.Should().BeFalse("must not buy PE when spot has reclaimed VWAP and 5m Supertrend is bullish");
+        result.Direction.Should().Be(SignalDirection.Wait);
+        result.Reasons.Should().Contain(r => r.Description.Contains("VWAP support blocks PE trend entry"));
+    }
 }
