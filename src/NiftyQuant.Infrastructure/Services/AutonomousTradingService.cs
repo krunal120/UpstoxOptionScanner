@@ -286,12 +286,17 @@ public class AutonomousTradingService : BackgroundService, IAutonomousTradingSer
                 return;
             }
 
-            // Oversized Single-Lot Risk Guard (protects smaller accounts from Bank Nifty monthly 1-lot risk > entire daily loss limit)
+            // Oversized Single-Lot & Remaining Daily Budget Risk Guard
+            // Protects against Bank Nifty monthly 1-lot risk (> daily loss limit) AND prevents opening a ₹2,200 risk trade when only ₹800 daily loss room remains
             var dailyStatus = await _riskService.GetDailyRiskStatusAsync();
             decimal minSingleLotRisk = Math.Round(signalProfile.LotSize * Math.Max(2m, signal.EntryPremium * 0.12m), 2);
-            if (dailyStatus.DailyLossLimit > 0m && minSingleLotRisk > dailyStatus.DailyLossLimit)
+            if (dailyStatus.DailyLossLimit > 0m &&
+                (minSingleLotRisk > dailyStatus.DailyLossLimit ||
+                 (dailyStatus.DailyLossRemaining > 0m && minSingleLotRisk > dailyStatus.DailyLossRemaining)))
             {
-                var riskMsg = $"[{signalProfile.Symbol}] Oversized 1-lot risk veto: Min 12% SL risk ₹{minSingleLotRisk:F0} exceeds daily loss limit ₹{dailyStatus.DailyLossLimit:F0}";
+                var riskMsg = minSingleLotRisk > dailyStatus.DailyLossLimit
+                    ? $"[{signalProfile.Symbol}] Oversized 1-lot risk veto: Min 12% SL risk ₹{minSingleLotRisk:F0} exceeds daily loss limit ₹{dailyStatus.DailyLossLimit:F0}"
+                    : $"[{signalProfile.Symbol}] Remaining daily loss budget veto: Min 12% SL risk ₹{minSingleLotRisk:F0} exceeds remaining daily loss room ₹{dailyStatus.DailyLossRemaining:F0}";
                 RecordSkipOrVeto(riskMsg);
                 _logger.LogWarning("[AUTO-TRADER RISK VETO] {Reason}", riskMsg);
                 return;

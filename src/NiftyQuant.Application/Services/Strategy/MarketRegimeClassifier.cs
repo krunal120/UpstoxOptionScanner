@@ -92,12 +92,16 @@ public class MarketRegimeClassifier : IMarketRegimeClassifier
         }
 
         // 4. Sideways / Rangebound Regime
-        // Weak ADX (< 20) or EMAs converged / price oscillating tightly around VWAP
+        // Weak ADX (< 20) or EMAs converged, ONLY when spot is NOT strongly displaced from VWAP during an active 15m trend
         bool isAdxWeak = adx15m < 20m;
         bool isEmaFlat = snap15m != null && snap15m.Ema9.HasValue && snap15m.Ema21.HasValue &&
                          (Math.Abs(snap15m.Ema9.Value - snap15m.Ema21.Value) / spot) < 0.002m;
+        bool isDisplacedBearishCrash = is15mBearish && snap5m?.Vwap != null && spot > 0m &&
+                                       ((snap5m.Vwap.Value - spot) / spot) > 0.004m;
+        bool isDisplacedBullishRally = is15mBullish && snap5m?.Vwap != null && spot > 0m &&
+                                       ((spot - snap5m.Vwap.Value) / spot) > 0.004m;
 
-        if (isAdxWeak || isEmaFlat)
+        if ((isAdxWeak || isEmaFlat) && !isDisplacedBearishCrash && !isDisplacedBullishRally)
         {
             return new MarketRegimeResult
             {

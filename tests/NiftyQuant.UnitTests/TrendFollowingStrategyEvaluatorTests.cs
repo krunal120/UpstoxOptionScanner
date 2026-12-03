@@ -382,4 +382,53 @@ public class TrendFollowingStrategyEvaluatorTests
         result.Direction.Should().Be(SignalDirection.Wait);
         result.Reasons.Should().Contain(r => r.Description.Contains("VWAP support blocks PE trend entry"));
     }
+
+    [Fact]
+    public void Evaluate_WhenOverExtendedBelowVwapDespiteHighBaseScore_HardBlocksNoChaseTrade()
+    {
+        // Regression test for 03-Dec-2026 10:06 AM NIFTY 25700 PE loss:
+        // Base score was 85 (15m EMA +25, MTF ST +20, RSI 43.5 +15, PCR 0.70 +25),
+        // but Spot was 83.4 pts below VWAP (max 55 pts) and must NOT trigger BuyPe.
+        var regime = new MarketRegimeResult
+        {
+            Regime = MarketRegimeType.StrongBearish,
+            TrendAllowedBullish = false,
+            TrendAllowedBearish = true
+        };
+
+        var context = new StrategyAnalysisContext
+        {
+            UnderlyingKey = "NSE_INDEX|Nifty 50",
+            CurrentPrice = 25612.5m,
+            MultiTimeframeState = new MultiTimeframeIndicatorState
+            {
+                Timeframe15m = new IndicatorSnapshotDto
+                {
+                    Ema9 = 25680m,
+                    Ema21 = 25750m,
+                    SupertrendIsBullish = false,
+                    Adx14 = 28m
+                },
+                Timeframe5m = new IndicatorSnapshotDto
+                {
+                    Ema9 = 25640m,
+                    Ema21 = 25680m,
+                    Vwap = 25695.9m, // 83.4 pts above spot -> Over-Extended
+                    SupertrendIsBullish = false,
+                    Rsi14 = 43.5m
+                }
+            },
+            OptionsReport = new OptionsIntelligenceReportDto
+            {
+                OptionsSentimentScore = -25,
+                PcrAnalysis = new PcrAnalysisDto { PcrOi = 0.70m }
+            }
+        };
+
+        var result = _evaluator.Evaluate(context, regime);
+
+        result.HasSignal.Should().BeFalse("No-Chase Warning must hard-block entries far below VWAP");
+        result.Direction.Should().Be(SignalDirection.Wait);
+        result.Reasons.Should().Contain(r => r.Description.Contains("No-Chase Warning"));
+    }
 }

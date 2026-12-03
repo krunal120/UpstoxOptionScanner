@@ -145,4 +145,36 @@ public class MarketRegimeClassifierTests
         result.TrendAllowedBearish.Should().BeFalse();
         result.ReversalAllowed.Should().BeTrue("reversals are permitted in sideways market");
     }
+
+    [Fact]
+    public void ClassifyRegime_WhenSpotIsDisplacedFarBelowVwapInBearishTrend_BlocksReversalsEvenIfAdxDips()
+    {
+        // Regression test for 03-Dec-2026 11:58 AM crash: Spot at 25538 vs VWAP 25695 (-0.61%)
+        var context = new StrategyAnalysisContext
+        {
+            CurrentPrice = 25538.9m,
+            IndiaVix = 15.7m,
+            MultiTimeframeState = new MultiTimeframeIndicatorState
+            {
+                Timeframe15m = new IndicatorSnapshotDto
+                {
+                    Adx14 = 18.5m,
+                    Ema9 = 25600m,
+                    Ema21 = 25680m,
+                    SupertrendIsBullish = false
+                },
+                Timeframe5m = new IndicatorSnapshotDto
+                {
+                    Ema9 = 25560m,
+                    Ema21 = 25610m,
+                    Vwap = 25695.9m
+                }
+            }
+        };
+
+        var result = _classifier.ClassifyRegime(context);
+
+        result.Regime.Should().NotBe(MarketRegimeType.Sideways);
+        result.ReversalAllowed.Should().BeFalse("must not allow counter-trend reversal during displaced bearish crash");
+    }
 }

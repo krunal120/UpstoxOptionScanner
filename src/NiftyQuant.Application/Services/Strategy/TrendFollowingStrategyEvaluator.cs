@@ -46,6 +46,7 @@ public class TrendFollowingStrategyEvaluator : IStrategyEvaluator
             }
 
             // 2. VWAP Relationship & No-Chase Guard (Dynamically scaled by index profile)
+            bool isBullOverExtended = false;
             if (snap5m.Vwap.HasValue)
             {
                 var vwap = snap5m.Vwap.Value;
@@ -54,12 +55,13 @@ public class TrendFollowingStrategyEvaluator : IStrategyEvaluator
                     var distFromVwap = spot - vwap;
                     if (distFromVwap > profile.VwapOverExtendedPoints)
                     {
-                        // Over-extended! Deduct 20 points
-                        bullScore -= 20m;
+                        // Over-extended! Hard-block chasing far above VWAP
+                        isBullOverExtended = true;
+                        bullScore -= 35m;
                         bullReasons.Add(new SignalReasonDto 
                         { 
                             Category = "VolumeBreadth", 
-                            ScoreContribution = -20m, 
+                            ScoreContribution = -35m, 
                             Description = $"No-Chase Warning: Spot {spot:F1} is over-extended {distFromVwap:F1} pts above VWAP {vwap:F1} for {profile.DisplayName} (Max allowed {profile.VwapOverExtendedPoints} pts)." 
                         });
                     }
@@ -154,7 +156,7 @@ public class TrendFollowingStrategyEvaluator : IStrategyEvaluator
 
             result.BullishScore = bullScore;
             result.Reasons = bullReasons;
-            if (bullScore >= 65m)
+            if (bullScore >= 65m && !isBullOverExtended)
             {
                 result.HasSignal = true;
                 result.Direction = bullScore >= 80m ? SignalDirection.StrongBuyCe : SignalDirection.BuyCe;
@@ -184,6 +186,7 @@ public class TrendFollowingStrategyEvaluator : IStrategyEvaluator
             }
 
             // 2. VWAP Relationship & No-Chase Guard (Dynamically scaled by index profile)
+            bool isBearOverExtended = false;
             if (snap5m.Vwap.HasValue)
             {
                 var vwap = snap5m.Vwap.Value;
@@ -192,12 +195,13 @@ public class TrendFollowingStrategyEvaluator : IStrategyEvaluator
                     var distFromVwap = vwap - spot;
                     if (distFromVwap > profile.VwapOverExtendedPoints)
                     {
-                        // Over-dumped! Deduct 20 points
-                        bearScore -= 20m;
+                        // Over-dumped! Hard-block chasing far below VWAP
+                        isBearOverExtended = true;
+                        bearScore -= 35m;
                         bearReasons.Add(new SignalReasonDto 
                         { 
                             Category = "VolumeBreadth", 
-                            ScoreContribution = -20m, 
+                            ScoreContribution = -35m, 
                             Description = $"No-Chase Warning: Spot {spot:F1} is over-extended {distFromVwap:F1} pts below VWAP {vwap:F1} for {profile.DisplayName} (Max allowed {profile.VwapOverExtendedPoints} pts)." 
                         });
                     }
@@ -292,7 +296,7 @@ public class TrendFollowingStrategyEvaluator : IStrategyEvaluator
 
             result.BearishScore = bearScore;
             result.Reasons = bearReasons;
-            if (bearScore >= 65m)
+            if (bearScore >= 65m && !isBearOverExtended)
             {
                 result.HasSignal = true;
                 result.Direction = bearScore >= 80m ? SignalDirection.StrongBuyPe : SignalDirection.BuyPe;

@@ -122,4 +122,42 @@ public class ReversalStrategyEvaluatorTests
         result.Direction.Should().Be(SignalDirection.BuyPe);
         result.BearishScore.Should().BeGreaterThanOrEqualTo(65m);
     }
+
+    [Fact]
+    public void Evaluate_DuringBearish15mWaterfallBelow5mEma9_BlocksFallingKnifeCallReversal()
+    {
+        var regime = new MarketRegimeResult
+        {
+            Regime = MarketRegimeType.Sideways,
+            ReversalAllowed = true
+        };
+
+        var context = new StrategyAnalysisContext
+        {
+            CurrentPrice = 25538.9m,
+            MultiTimeframeState = new MultiTimeframeIndicatorState
+            {
+                Timeframe15m = new IndicatorSnapshotDto
+                {
+                    SupertrendIsBullish = false
+                },
+                Timeframe5m = new IndicatorSnapshotDto
+                {
+                    Ema9 = 25575m, // Price has not reclaimed 5m EMA9
+                    BollingerLower = 25535m,
+                    Rsi14 = 33.9m
+                }
+            },
+            OptionsReport = new OptionsIntelligenceReportDto
+            {
+                KeyLevels = new SupportResistanceLevelsDto { MajorPutSupport = 25000m },
+                PcrAnalysis = new PcrAnalysisDto { PcrOi = 0.66m }
+            }
+        };
+
+        var result = _evaluator.Evaluate(context, regime);
+
+        result.HasSignal.Should().BeFalse("must not buy counter-trend CE before 5m EMA9 is reclaimed during a 15m bearish waterfall");
+        result.Direction.Should().Be(SignalDirection.Wait);
+    }
 }
